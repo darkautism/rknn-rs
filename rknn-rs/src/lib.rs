@@ -216,9 +216,9 @@ pub mod prelude {
                 name: c_char_array_to_string(&raw.name),
                 n_elems: raw.n_elems,
                 size: raw.size,
-                fmt: RknnTensorFormat::from_int(raw.fmt),
-                type_: RknnTensorType::from_int(raw.type_),
-                qnt_type: RknnTensorQntType::from_int(raw.qnt_type),
+                fmt: RknnTensorFormat::from_int(raw.fmt as u32),
+                type_: RknnTensorType::from_int(raw.type_ as u32),
+                qnt_type: RknnTensorQntType::from_int(raw.qnt_type as u32),
                 fl: raw.fl,
                 zp: raw.zp,
                 scale: raw.scale,
@@ -227,6 +227,43 @@ pub mod prelude {
                 pass_through: raw.pass_through != 0,
                 h_stride: raw.h_stride,
             }
+        }
+    }
+
+    impl RknnTensorAttr {
+        fn to_raw(&self) -> Result<rknn_sys::_rknn_tensor_attr, Error> {
+            let mut raw: rknn_sys::_rknn_tensor_attr = unsafe { mem::zeroed() };
+            let n_dims = self.n_dims as usize;
+            if n_dims > raw.dims.len() || self.dims.len() < n_dims {
+                return Err(Error(format!(
+                    "Invalid tensor dimensions: n_dims is {}, but dims contains {} elements",
+                    self.n_dims,
+                    self.dims.len()
+                )));
+            }
+
+            raw.index = self.index;
+            raw.n_dims = self.n_dims;
+            raw.dims[..n_dims].copy_from_slice(&self.dims[..n_dims]);
+            raw.n_elems = self.n_elems;
+            raw.size = self.size;
+            raw.fmt = self.fmt as _;
+            raw.type_ = self.type_ as _;
+            raw.qnt_type = self.qnt_type as _;
+            raw.fl = self.fl;
+            raw.zp = self.zp;
+            raw.scale = self.scale;
+            raw.w_stride = self.w_stride;
+            raw.size_with_stride = self.size_with_stride;
+            raw.pass_through = self.pass_through as u8;
+            raw.h_stride = self.h_stride;
+
+            let name = self.name.as_bytes();
+            let name_len = name.len().min(raw.name.len().saturating_sub(1));
+            for (dst, src) in raw.name.iter_mut().zip(&name[..name_len]) {
+                *dst = *src as c_char;
+            }
+            Ok(raw)
         }
     }
 
@@ -550,8 +587,8 @@ pub mod prelude {
                 buf: buf.as_ptr() as *mut c_void,
                 size: total_bytes,
                 pass_through: if pass_through { 1 } else { 0 },
-                type_: type_ as u32,
-                fmt: fmt as u32,
+                type_: type_ as _,
+                fmt: fmt as _,
             };
 
             let result = unsafe { rknn_sys::rknn_inputs_set(self.context, 1, &mut c_input) };
@@ -575,14 +612,16 @@ pub mod prelude {
         ) -> Result<(), Error> {
             let mut c_inputs: Vec<rknn_sys::rknn_input> = inputs
                 .iter()
-                .map(|(idx, data, pass_through, type_, fmt)| rknn_sys::rknn_input {
-                    index: *idx as u32,
-                    buf: data.as_ptr() as *mut c_void,
-                    size: data.len() as u32,
-                    pass_through: if *pass_through { 1 } else { 0 },
-                    type_: *type_ as u32,
-                    fmt: *fmt as u32,
-                })
+                .map(
+                    |(idx, data, pass_through, type_, fmt)| rknn_sys::rknn_input {
+                        index: *idx as u32,
+                        buf: data.as_ptr() as *mut c_void,
+                        size: data.len() as u32,
+                        pass_through: if *pass_through { 1 } else { 0 },
+                        type_: *type_ as _,
+                        fmt: *fmt as _,
+                    },
+                )
                 .collect();
             let result = unsafe {
                 rknn_sys::rknn_inputs_set(
@@ -766,6 +805,31 @@ pub mod prelude {
             })
         }
 
+        /// Bind tensor memory to a model input or output for zero-copy inference.
+        ///
+        /// Use attributes returned by [`Rknn::input_attrs`] or [`Rknn::output_attrs`].
+        /// After [`Rknn::run`], output data is read directly from the bound
+        /// [`RknnTensorMemory`] without calling [`Rknn::outputs_get`].
+        pub fn set_io_mem(
+            &self,
+            memory: &mut RknnTensorMemory<'_>,
+            attr: &RknnTensorAttr,
+        ) -> Result<(), Error> {
+            if memory.context != self.context {
+                return Err(Error(
+                    "Tensor memory belongs to a different RKNN context.".to_string(),
+                ));
+            }
+            let mut raw_attr = attr.to_raw()?;
+            let raw_memory = memory.raw_mut_ref()? as *mut rknn_sys::rknn_tensor_mem;
+            let result =
+                unsafe { rknn_sys::rknn_set_io_mem(self.context, raw_memory, &mut raw_attr) };
+            if result != 0 {
+                return rkerr!("rknn_set_io_mem failed.", result);
+            }
+            Ok(())
+        }
+
         /// Retrieve input/output information of the model.
         ///
         /// This method queries the model's input and output tensor attributes and prints them.
@@ -843,11 +907,7 @@ pub mod prelude {
             if desired.buf.is_null() {
                 // Release all before returning error
                 unsafe {
-                    rknn_sys::rknn_outputs_release(
-                        self.context,
-                        n_total,
-                        all_raws.as_mut_ptr(),
-                    );
+                    rknn_sys::rknn_outputs_release(self.context, n_total, all_raws.as_mut_ptr());
                 }
                 return Err(Error(format!(
                     "rknn_outputs_get returned null buffer for output index {}",
@@ -856,8 +916,7 @@ pub mod prelude {
             }
             let element_size = mem::size_of::<T>();
             let num_elements = desired.size as usize / element_size;
-            let t_slice =
-                unsafe { slice::from_raw_parts(desired.buf as *const T, num_elements) };
+            let t_slice = unsafe { slice::from_raw_parts(desired.buf as *const T, num_elements) };
 
             Ok(RknnOutput {
                 context: self.context,
