@@ -207,6 +207,9 @@ pub mod prelude {
     }
 
     impl From<rknn_sys::_rknn_tensor_attr> for RknnTensorAttr {
+        // bindgen picks the C enum's integer type per target (u32 on most, i32 on some),
+        // so the `as u32` casts are needed even where clippy sees them as no-ops.
+        #[allow(clippy::unnecessary_cast)]
         fn from(raw: rknn_sys::_rknn_tensor_attr) -> Self {
             let dims_len = raw.n_dims.min(raw.dims.len() as u32) as usize;
             RknnTensorAttr {
@@ -810,6 +813,10 @@ pub mod prelude {
         /// Use attributes returned by [`Rknn::input_attrs`] or [`Rknn::output_attrs`].
         /// After [`Rknn::run`], output data is read directly from the bound
         /// [`RknnTensorMemory`] without calling [`Rknn::outputs_get`].
+        ///
+        /// The runtime keeps a pointer to the bound buffer. Keep `memory` alive for as long
+        /// as you call [`Rknn::run`]: dropping it releases the buffer with `rknn_destroy_mem`
+        /// while the context may still point at it.
         pub fn set_io_mem(
             &self,
             memory: &mut RknnTensorMemory<'_>,

@@ -69,11 +69,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     rknn.set_io_mem(&mut input_mem, input_attr)?;
     rknn.set_io_mem(&mut output_mem, output_attr)?;
 
+    // Input bytes laid out as input_attr describes (fmt, type_). If
+    // size_with_stride != size, each row must be padded to w_stride.
+    let flattened_input: Vec<u8> = vec![0; input_mem.size()? as usize];
     input_mem.write_slice(&flattened_input)?;
     rknn.run()?;
 
     // Native output data; interpret it using output_attr.type_ and quantization parameters.
-    let output = output_mem.as_bytes()?;
+    let _output: &[u8] = output_mem.as_bytes()?;
     // Do something with the data. No rknn_outputs_get / outputs_get call is needed.
     Ok(())
 }
@@ -81,7 +84,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 For models with multiple tensors, allocate and bind one `RknnTensorMemory` per input and
 output using its corresponding `RknnTensorAttr`. Both allocations are released through
-`rknn_destroy_mem` when they go out of scope.
+`rknn_destroy_mem` when they go out of scope, so keep every bound `RknnTensorMemory` alive
+for as long as you keep calling `run`.
 
 ## LICENSE
 
@@ -95,3 +99,17 @@ Issues and Pull Requests are welcome\! If you find any missing API bindings or h
 
 ![Sense Voice Small rknn using rust](https://github.com/darkautism/sensevoice-rs)
 
+
+## Support the Project
+
+If this project has saved you time or helped you in your workflow, consider supporting its continued development. Your contribution helps me keep the project maintained and feature-rich!
+
+[![][ko-fi-shield]][ko-fi-link]
+[![][paypal-shield]][paypal-link]
+
+
+<!-- Link Definitions -->
+[ko-fi-shield]: https://img.shields.io/badge/Ko--fi-F16061?style=for-the-badge&logo=ko-fi&logoColor=white
+[ko-fi-link]: https://ko-fi.com/kautism
+[paypal-shield]: https://img.shields.io/badge/PayPal-00457C?style=for-the-badge&logo=paypal&logoColor=white
+[paypal-link]: https://paypal.me/kautism
