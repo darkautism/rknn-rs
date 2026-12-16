@@ -2,7 +2,29 @@
 
 ## [Unreleased]
 
-## [v0.2.5] / rknn-sys-rs [v0.2.0]
+## [v0.3.0] / rknn-sys-rs [v0.2.0]
+
+### Breaking
+
+- **`&mut self` for everything that makes the runtime read or write**: `input_set`,
+  `input_set_slice`, `inputs_set_batch`, `run`, `outputs_get`, `outputs_get_by_index`,
+  `set_core_mask` and `set_batch_core_num` now take `&mut self`. An output borrows the `Rknn`
+  until it is dropped, so it can no longer be read while a later run overwrites it. Declare
+  the model as `let mut rknn`.
+- **`Rknn` is no longer `Sync`** (it stays `Send`). Sharing one context between threads let
+  two threads call the runtime on it at once. Use `Rknn::duplicate` for parallel inference.
+- **`RknnTensorMemory::sync` takes `&mut self`**, so memory cannot change under a slice that
+  is still being read.
+- **`outputs_get_by_index` checks size and alignment**: viewing an output as a `T` that does
+  not fit now returns an error instead of building a misaligned slice. `output_to_vec` copies
+  without needing alignment.
+- **`set_io_mem` checks the attribute**: the format, dims and strides must match one of the
+  model's own layouts for that tensor, and the buffer is sized for the largest of them, so an
+  edited `size` can no longer make the runtime write past the buffer.
+- **Inputs are checked**: `input_set*` refuses an out-of-range index, an invalid type or
+  format, or a buffer shorter than the tensor.
+- **rknn-sys-rs 0.2.0**: `rknn_init_extend` gained the `user_key` field, so code that builds
+  the struct field by field must set it (or start from `mem::zeroed()`).
 
 ### Added
 
@@ -11,25 +33,41 @@
   (`rknn_decrypt_key_mem` and the `user_key` field of `rknn_init_extend`) and three error codes:
   `RKNN_ERR_KEY_INVALID` (-14), `RKNN_ERR_DECRYPT_FAILED` (-15) and
   `RKNN_ERR_SOC_BIND_FAILED` (-16).
-- **Encrypted models**: Added `Rknn::new_encrypted(model_path, key)`, which loads a model
-  encrypted with RKNN Toolkit 2.5.0. The key envelope is copied and owned by the `Rknn` until
-  the context is destroyed, then wiped, so safe code cannot free key memory the runtime may
-  still read. Needs a 2.5.0 or newer `librknnrt`. `rknn_init` errors -14, -15 and -16 now
-  come with a readable message.
-- **RV1103 zero-copy inference**: Added `Rknn::set_io_mem` / `Rknn::set_io_mem2`, which
-  allocate tensor memory and bind it to a model input or output, and `Rknn::io_mem` to read or
-  write it. The `Rknn` owns bound memory until it is dropped, so safe code cannot free a buffer
-  the runtime still uses. Outputs are read straight from the bound memory after `run`, without
-  `rknn_inputs_set` or `rknn_outputs_get`.
+- **Encrypted models**: `Rknn::new_encrypted(model_path, key)` and
+  `RknnOptions::decrypt_key`. The key is copied, kept until the context is destroyed, then
+  wiped. Needs a 2.5.0 or newer `librknnrt`.
+- **`RknnOptions`**: a builder for every `rknn_init` flag the safe API can offer: priority,
+  performance collection, model-info-only, GPU fallback, SRAM, process priority, cache flush
+  control, weight sharing with another `Rknn`, and weight/internal memory allocated outside
+  the runtime (`RknnOutsideMem`, released with the model). `Rknn::from_bytes` loads a model
+  from memory.
+- **`Rknn::duplicate`** (`rknn_dup_context`): a second context sharing the weights, to move to
+  another thread.
+- **Dynamic shapes**: `Rknn::set_input_shapes` and `Rknn::input_dynamic_range`.
+- **Queries**: `tensor_attr` / `tensor_attrs` for every attribute query (native, NHWC,
+  current), `mem_size`, `custom_string`, `perf_run`, `perf_detail`.
+- **Outputs**: `Rknn::outputs` returns every output of a run at once; `output_to_vec` and
+  `outputs_to_vec` return owned copies.
+- **Bound memory**: `bind_input_mem` / `bind_output_mem` bind memory for a tensor in its
+  current layout; `RknnIoMem` gained `size`, `fd`, `as_bytes`, `as_slice` and `sync`.
+- **Matrix multiplication**: `RknnMatmul` wraps the whole `rknn_matmul_api.h` (fixed and
+  dynamic shapes, quantisation parameters, core mask, B layout conversion). It allocates,
+  binds and releases A, B and C itself.
+- **RV1103 zero-copy inference**: `Rknn::set_io_mem` / `Rknn::set_io_mem2` allocate tensor
+  memory and bind it to a model input or output, and `Rknn::io_mem` reads or writes it. The
+  `Rknn` owns bound memory until it is dropped.
 
 ### Changed
 
-- **rknn-sys-rs 0.2.0 (breaking)**: `rknn_init_extend` gained the `user_key` field, so code
-  that builds the struct field by field must set it (or start from `mem::zeroed()`).
 - **bindgen**: Updated the build dependency from 0.72 to 0.73.
+- The safe crate is split into modules; everything is still re-exported from `prelude`.
 
 ### Fixed
 
+- **Soundness**: new tensor memory is zero-filled instead of exposing uninitialised bytes; a
+  failed `rknn_init` no longer leads to destroying an invalid context; memory from
+  `create_mem` can no longer be sent to another thread; viewing an output as a zero-sized
+  type no longer divides by zero.
 - **Cross-platform enum conversion**: Tensor enum values now use the integer type generated by
   `bindgen` instead of assuming `u32`, fixing compilation with signed C enum representations.
 
