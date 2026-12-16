@@ -1,0 +1,70 @@
+name: Publish
+
+# Publishes to crates.io only when a crate's version in Cargo.toml is not on
+# crates.io yet. Pushes to master that don't bump a version do nothing.
+# Auth uses crates.io Trusted Publishing (OIDC), so no token is stored here.
+
+on:
+  push:
+    branches: [ "master" ]
+    paths:
+      - "rknn-sys-rs/Cargo.toml"
+      - "rknn-rs/Cargo.toml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+    - uses: actions/checkout@v6
+
+    - name: Find versions not yet on crates.io
+      id: check
+      run: |
+        set -euo pipefail
+        meta=$(cargo metadata --no-deps --format-version 1)
+        check() {
+          local crate=$1 key=$2 version code
+          version=$(jq -r --arg c "$crate" '.packages[] | select(.name == $c) | .version' <<<"$meta")
+          code=$(curl -sS -o /dev/null -w '%{http_code}' \
+            -A 'rknn-rs publish workflow (https://github.com/darkautism/rknn-rs)' \
+            "https://crates.io/api/v1/crates/$crate/$version")
+          case "$code" in
+            200) echo "$crate $version is already published"; echo "$key=false" >> "$GITHUB_OUTPUT" ;;
+            404) echo "$crate $version is new, will publish"; echo "$key=true" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::crates.io answered $code for $crate $version"; exit 1 ;;
+          esac
+        }
+        check rknn-sys-rs sys
+        check rknn-rs safe
+
+    - name: Get a crates.io token
+      if: steps.check.outputs.sys == 'true' || steps.check.outputs.safe == 'true'
+      id: auth
+      uses: rust-lang/crates-io-auth-action@v1
+
+    # The sys crate goes first; cargo publish waits until it is in the index,
+    # so the safe crate can then depend on the new version.
+    - name: Publish rknn-sys-rs
+      if: steps.check.outputs.sys == 'true'
+      run: cargo publish -p rknn-sys-rs
+      env:
+        CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+    - name: Publish rknn-rs
+      if: steps.check.outputs.safe == 'true'
+      run: cargo publish -p rknn-rs
+      env:
+        CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
