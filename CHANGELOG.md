@@ -4,9 +4,11 @@
 
 ### Added
 
-- **RV1103 zero-copy inference**: Added `Rknn::set_io_mem` for binding memory allocated by
-  `create_mem` / `create_mem2` to model inputs and outputs. Outputs can be read directly from
-  `RknnTensorMemory` after `run`, without `rknn_inputs_set` or `rknn_outputs_get`.
+- **RV1103 zero-copy inference**: Added `Rknn::set_io_mem` / `Rknn::set_io_mem2`, which
+  allocate tensor memory and bind it to a model input or output, and `Rknn::io_mem` to read or
+  write it. The `Rknn` owns bound memory until it is dropped, so safe code cannot free a buffer
+  the runtime still uses. Outputs are read straight from the bound memory after `run`, without
+  `rknn_inputs_set` or `rknn_outputs_get`.
 
 ### Fixed
 

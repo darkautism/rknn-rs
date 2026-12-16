@@ -53,39 +53,35 @@ queries, `run`, and resource cleanup use the same `Rknn` API as on other chips.
 use rknn_rs::prelude::*;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let rknn = Rknn::new("model.rknn")?;
+    let mut rknn = Rknn::new("model.rknn")?;
     let model_info = rknn.model_info()?;
-    let input_attr = &model_info.input_attrs[0];
-    let output_attr = &model_info.output_attrs[0];
 
-    let input_size = if input_attr.size_with_stride == 0 {
-        input_attr.size
-    } else {
-        input_attr.size_with_stride
-    };
-    let mut input_mem = rknn.create_mem(input_size)?;
-    let mut output_mem = rknn.create_mem(output_attr.size)?;
+    // Change type_ / fmt on a cloned attr first if your model needs that.
+    let input = rknn.set_io_mem(&model_info.input_attrs[0])?;
+    let output = rknn.set_io_mem(&model_info.output_attrs[0])?;
 
-    rknn.set_io_mem(&mut input_mem, input_attr)?;
-    rknn.set_io_mem(&mut output_mem, output_attr)?;
+    {
+        let mut input_mem = rknn.io_mem(input)?;
+        // Input bytes laid out as the input attr describes (fmt, type_). If
+        // size_with_stride != size, each row must be padded to w_stride.
+        let flattened_input: Vec<u8> = vec![0; input_mem.size()? as usize];
+        input_mem.write_slice(&flattened_input)?;
+    }
 
-    // Input bytes laid out as input_attr describes (fmt, type_). If
-    // size_with_stride != size, each row must be padded to w_stride.
-    let flattened_input: Vec<u8> = vec![0; input_mem.size()? as usize];
-    input_mem.write_slice(&flattened_input)?;
     rknn.run()?;
 
-    // Native output data; interpret it using output_attr.type_ and quantization parameters.
+    // Native output data; interpret it using the output attr's type_ and quantization.
+    let output_mem = rknn.io_mem(output)?;
     let _output: &[u8] = output_mem.as_bytes()?;
-    // Do something with the data. No rknn_outputs_get / outputs_get call is needed.
+    // No rknn_outputs_get / outputs_get call is needed.
     Ok(())
 }
 ```
 
-For models with multiple tensors, allocate and bind one `RknnTensorMemory` per input and
-output using its corresponding `RknnTensorAttr`. Both allocations are released through
-`rknn_destroy_mem` when they go out of scope, so keep every bound `RknnTensorMemory` alive
-for as long as you keep calling `run`.
+For models with multiple tensors, call `set_io_mem` once per input and output with its
+`RknnTensorAttr`. The `Rknn` owns every bound buffer and releases it with `rknn_destroy_mem`
+when it is dropped, so the runtime never sees freed memory. `io_mem` borrows the `Rknn`
+mutably, which is why the input view above is dropped before `run`.
 
 ## LICENSE
 
