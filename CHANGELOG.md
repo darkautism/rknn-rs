@@ -2,13 +2,31 @@
 
 ## [Unreleased]
 
+## [v0.2.5] / rknn-sys-rs [v0.2.0]
+
 ### Added
 
+- **RKNN Toolkit 2.5.0 support**: Synced `rknn_api.h` and `rknn_matmul_api.h` with RKNN Toolkit
+  2.5.0. The 2.5.0 headers add no new functions; they add model encryption support
+  (`rknn_decrypt_key_mem` and the `user_key` field of `rknn_init_extend`) and three error codes:
+  `RKNN_ERR_KEY_INVALID` (-14), `RKNN_ERR_DECRYPT_FAILED` (-15) and
+  `RKNN_ERR_SOC_BIND_FAILED` (-16).
+- **Encrypted models**: Added `Rknn::new_encrypted(model_path, key)`, which loads a model
+  encrypted with RKNN Toolkit 2.5.0. The key envelope is copied and owned by the `Rknn` until
+  the context is destroyed, then wiped, so safe code cannot free key memory the runtime may
+  still read. Needs a 2.5.0 or newer `librknnrt`. `rknn_init` errors -14, -15 and -16 now
+  come with a readable message.
 - **RV1103 zero-copy inference**: Added `Rknn::set_io_mem` / `Rknn::set_io_mem2`, which
   allocate tensor memory and bind it to a model input or output, and `Rknn::io_mem` to read or
   write it. The `Rknn` owns bound memory until it is dropped, so safe code cannot free a buffer
   the runtime still uses. Outputs are read straight from the bound memory after `run`, without
   `rknn_inputs_set` or `rknn_outputs_get`.
+
+### Changed
+
+- **rknn-sys-rs 0.2.0 (breaking)**: `rknn_init_extend` gained the `user_key` field, so code
+  that builds the struct field by field must set it (or start from `mem::zeroed()`).
+- **bindgen**: Updated the build dependency from 0.72 to 0.73.
 
 ### Fixed
 

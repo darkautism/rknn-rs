@@ -9,9 +9,9 @@
 
 | Component | Version |
 | --- | --- |
-| rknn-rs | 0.2.4 |
-| rknn-sys-rs | 0.1.2 |
-| RKNN Toolkit | 2.3.2 |
+| rknn-rs | 0.2.5 |
+| rknn-sys-rs | 0.2.0 |
+| RKNN Toolkit | 2.5.0 |
 
 ## Changelog
 
@@ -40,6 +40,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let asr_output = rknn.outputs_get::<f32>()?;
     // Do something with the data
+    Ok(())
+}
+```
+
+## Encrypted models
+
+RKNN Toolkit 2.5.0 can encrypt a model. Load it with the matching key envelope; this needs a
+2.5.0 or newer `librknnrt`.
+
+```rust
+use rknn_rs::prelude::*;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let key = std::fs::read("model.key")?;
+    let rknn = Rknn::new_encrypted("model.rknn", &key)?;
+    // The Rknn keeps its own copy of the key, so `key` can be dropped now.
+    drop(key);
+    // Use `rknn` like any other model.
     Ok(())
 }
 ```

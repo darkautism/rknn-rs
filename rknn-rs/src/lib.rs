@@ -24,7 +24,7 @@ pub mod prelude {
 
     fn c_char_array_to_string(chars: &[c_char]) -> String {
         let end = chars.iter().position(|&c| c == 0).unwrap_or(chars.len());
-        let bytes = unsafe { slice::from_raw_parts(chars.as_ptr() as *const u8, end) };
+        let bytes = unsafe { slice::from_raw_parts(chars.as_ptr().cast::<u8>(), end) };
         String::from_utf8_lossy(bytes).into_owned()
     }
 
@@ -512,7 +512,61 @@ pub mod prelude {
     pub struct Rknn {
         context: rknn_sys::rknn_context,
         io_mems: BoundIoMems,
+        // Declared after `context` on purpose: `Drop for Rknn` destroys the context first,
+        // and the key is only released afterwards, so the runtime can never see it freed.
+        decrypt_key: Option<DecryptKey>,
     }
+
+    /// Key envelope for an encrypted model, owned by the `Rknn` it was loaded with.
+    ///
+    /// The runtime gets a pointer to it in `rknn_init`. It is kept, unchanged, until the
+    /// context is destroyed, so it stays valid even if the runtime reads it after init.
+    struct DecryptKey {
+        bytes: Box<[u8]>,
+        mem: Box<rknn_sys::rknn_decrypt_key_mem>,
+    }
+
+    impl DecryptKey {
+        fn new(key: &[u8]) -> Result<Self, Error> {
+            if key.is_empty() {
+                return Err(Error("Decryption key is empty.".to_string()));
+            }
+            let key_size = u32::try_from(key.len())
+                .map_err(|_| Error("Decryption key is larger than 4 GiB.".to_string()))?;
+            let mut bytes: Box<[u8]> = key.into();
+            // A boxed slice never moves its heap buffer, so this pointer stays valid for as
+            // long as `bytes` lives, even when the `DecryptKey` itself is moved.
+            let mem = Box::new(rknn_sys::rknn_decrypt_key_mem {
+                key_data: bytes.as_mut_ptr() as *mut c_void,
+                key_size,
+            });
+            Ok(DecryptKey { bytes, mem })
+        }
+    }
+
+    impl Drop for DecryptKey {
+        fn drop(&mut self) {
+            // Wipe the key material before it is freed.
+            for b in self.bytes.iter_mut() {
+                unsafe { ptr::write_volatile(b, 0) };
+            }
+        }
+    }
+
+    impl std::fmt::Debug for DecryptKey {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            // Never print key material.
+            f.debug_struct("DecryptKey")
+                .field("len", &self.bytes.len())
+                .finish_non_exhaustive()
+        }
+    }
+
+    // SAFETY: the key bytes and the struct pointing at them are written once in
+    // `DecryptKey::new` and never touched again from Rust until they are wiped in `drop`,
+    // which needs ownership. The raw pointer inside only ever points into `bytes`.
+    unsafe impl Send for DecryptKey {}
+    unsafe impl Sync for DecryptKey {}
 
     /// Tensor memory bound with [`Rknn::set_io_mem`], owned by the `Rknn` it is bound to.
     #[derive(Debug, Default)]
@@ -610,32 +664,85 @@ pub mod prelude {
         /// If successful, returns an `Rknn` instance; otherwise, returns an `Error`.
         #[deprecated(since = "0.2.4", note = "use Rknn::new() instead")]
         pub fn rknn_init<P: AsRef<std::path::Path>>(model_path: P) -> Result<Self, Error> {
-            let mut ret = Rknn {
-                context: 0,
-                io_mems: BoundIoMems::default(),
-            };
-            let path_str = model_path.as_ref().to_string_lossy();
+            Self::init_from_path(model_path.as_ref(), None)
+        }
+
+        /// Load a plaintext RKNN model from a file.
+        pub fn new<P: AsRef<std::path::Path>>(model_path: P) -> Result<Self, Error> {
+            Self::init_from_path(model_path.as_ref(), None)
+        }
+
+        /// Load an encrypted RKNN model (RKNN Toolkit 2.5.0 model encryption) from a file.
+        ///
+        /// `key` is the RKKE key envelope that matches the model. It is copied, and the copy
+        /// is kept by the returned `Rknn` until it is dropped, then wiped. The caller's buffer
+        /// can be reused or dropped as soon as this returns.
+        ///
+        /// Needs a librknnrt from RKNN Toolkit 2.5.0 or newer; older runtimes cannot load
+        /// encrypted models.
+        ///
+        /// # Errors
+        ///
+        /// Fails if the key is empty or larger than 4 GiB, if the key envelope cannot be
+        /// parsed (`RKNN_ERR_KEY_INVALID`), if decryption fails (`RKNN_ERR_DECRYPT_FAILED`),
+        /// or if the model is bound to another SoC (`RKNN_ERR_SOC_BIND_FAILED`).
+        pub fn new_encrypted<P: AsRef<std::path::Path>>(
+            model_path: P,
+            key: &[u8],
+        ) -> Result<Self, Error> {
+            Self::init_from_path(model_path.as_ref(), Some(DecryptKey::new(key)?))
+        }
+
+        fn init_from_path(
+            model_path: &std::path::Path,
+            decrypt_key: Option<DecryptKey>,
+        ) -> Result<Self, Error> {
+            let path_str = model_path.to_string_lossy();
             let path_cstr = CString::new(path_str.as_ref())
                 .map_err(|e| Error(format!("Invalid model path: {}", e)))?;
 
-            unsafe {
-                let result = rknn_sys::rknn_init(
+            let mut ret = Rknn {
+                context: 0,
+                io_mems: BoundIoMems::default(),
+                decrypt_key,
+            };
+
+            // SAFETY: zero is a valid value for every field of this plain C struct
+            // (integers, a null pointer and a byte array).
+            let mut extend: rknn_sys::rknn_init_extend = unsafe { mem::zeroed() };
+            let extend_ptr = match ret.decrypt_key.as_mut() {
+                Some(key) => {
+                    extend.user_key = &mut *key.mem as *mut rknn_sys::rknn_decrypt_key_mem;
+                    &mut extend as *mut rknn_sys::rknn_init_extend
+                }
+                None => null_mut(),
+            };
+
+            let result = unsafe {
+                rknn_sys::rknn_init(
                     &mut ret.context,
                     path_cstr.as_ptr() as *mut std::ffi::c_void,
                     0,
                     0,
-                    null_mut(),
-                );
-                if result != 0 {
-                    return rkerr!("rknn_init failed.", result);
-                }
+                    extend_ptr,
+                )
+            };
+            if result != 0 {
+                let msg = match result {
+                    rknn_sys::RKNN_ERR_KEY_INVALID => {
+                        "rknn_init failed: the decryption key envelope is invalid."
+                    }
+                    rknn_sys::RKNN_ERR_DECRYPT_FAILED => {
+                        "rknn_init failed: model or key decryption failed."
+                    }
+                    rknn_sys::RKNN_ERR_SOC_BIND_FAILED => {
+                        "rknn_init failed: the model is bound to a different SoC."
+                    }
+                    _ => "rknn_init failed.",
+                };
+                return rkerr!(msg, result);
             }
             Ok(ret)
-        }
-
-        #[allow(deprecated)]
-        pub fn new<P: AsRef<std::path::Path>>(model_path: P) -> Result<Self, Error> {
-            Self::rknn_init(model_path)
         }
 
         /// Set the model's input.
@@ -665,7 +772,7 @@ pub mod prelude {
             type_: RknnTensorType,
             fmt: RknnTensorFormat,
         ) -> Result<(), Error> {
-            let total_bytes = (buf.len() * mem::size_of::<T>()) as u32;
+            let total_bytes = mem::size_of_val(buf) as u32;
             let mut c_input = rknn_sys::rknn_input {
                 index: index as u32,
                 buf: buf.as_ptr() as *mut c_void,
@@ -1063,12 +1170,50 @@ pub mod prelude {
 
         /// Get the model's first output as float32.
         ///
-        /// Convenience wrapper around [`outputs_get_by_index`] for single-output models.
+        /// Convenience wrapper around [`Self::outputs_get_by_index`] for single-output models.
         /// Asks the runtime to convert the output to float32 (`want_float = true`).
         pub fn outputs_get<'a, T: Pod + Copy + 'static>(
             &'a self,
         ) -> Result<RknnOutput<'a, T>, Error> {
             self.outputs_get_by_index(0, true)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn decrypt_key_rejects_empty_key() {
+            assert!(DecryptKey::new(&[]).is_err());
+        }
+
+        #[test]
+        fn decrypt_key_owns_a_copy_and_points_at_it() {
+            let mut caller = vec![1u8, 2, 3, 4, 5];
+            let key = DecryptKey::new(&caller).unwrap();
+            // The caller's buffer can change or go away without touching the key.
+            caller.iter_mut().for_each(|b| *b = 0);
+            drop(caller);
+
+            assert_eq!(key.mem.key_size, 5);
+            assert_eq!(key.mem.key_data as *const u8, key.bytes.as_ptr());
+            assert_eq!(&*key.bytes, &[1, 2, 3, 4, 5]);
+
+            // Moving the owner keeps the heap buffers, so the pointer stays valid.
+            let key = std::hint::black_box(key);
+            let data = unsafe {
+                slice::from_raw_parts(key.mem.key_data as *const u8, key.mem.key_size as usize)
+            };
+            assert_eq!(data, &[1, 2, 3, 4, 5]);
+        }
+
+        #[test]
+        fn decrypt_key_debug_hides_key_bytes() {
+            let key = DecryptKey::new(&[0xAB; 8]).unwrap();
+            let shown = format!("{:?}", key);
+            assert!(shown.contains("len: 8"));
+            assert!(!shown.contains("171"));
         }
     }
 }
