@@ -207,6 +207,9 @@ pub mod prelude {
     }
 
     impl From<rknn_sys::_rknn_tensor_attr> for RknnTensorAttr {
+        // bindgen picks the C enum's integer type per target (u32 on most, i32 on some),
+        // so the `as u32` casts are needed even where clippy sees them as no-ops.
+        #[allow(clippy::unnecessary_cast)]
         fn from(raw: rknn_sys::_rknn_tensor_attr) -> Self {
             let dims_len = raw.n_dims.min(raw.dims.len() as u32) as usize;
             RknnTensorAttr {
@@ -216,9 +219,9 @@ pub mod prelude {
                 name: c_char_array_to_string(&raw.name),
                 n_elems: raw.n_elems,
                 size: raw.size,
-                fmt: RknnTensorFormat::from_int(raw.fmt),
-                type_: RknnTensorType::from_int(raw.type_),
-                qnt_type: RknnTensorQntType::from_int(raw.qnt_type),
+                fmt: RknnTensorFormat::from_int(raw.fmt as u32),
+                type_: RknnTensorType::from_int(raw.type_ as u32),
+                qnt_type: RknnTensorQntType::from_int(raw.qnt_type as u32),
                 fl: raw.fl,
                 zp: raw.zp,
                 scale: raw.scale,
@@ -227,6 +230,43 @@ pub mod prelude {
                 pass_through: raw.pass_through != 0,
                 h_stride: raw.h_stride,
             }
+        }
+    }
+
+    impl RknnTensorAttr {
+        fn to_raw(&self) -> Result<rknn_sys::_rknn_tensor_attr, Error> {
+            let mut raw: rknn_sys::_rknn_tensor_attr = unsafe { mem::zeroed() };
+            let n_dims = self.n_dims as usize;
+            if n_dims > raw.dims.len() || self.dims.len() < n_dims {
+                return Err(Error(format!(
+                    "Invalid tensor dimensions: n_dims is {}, but dims contains {} elements",
+                    self.n_dims,
+                    self.dims.len()
+                )));
+            }
+
+            raw.index = self.index;
+            raw.n_dims = self.n_dims;
+            raw.dims[..n_dims].copy_from_slice(&self.dims[..n_dims]);
+            raw.n_elems = self.n_elems;
+            raw.size = self.size;
+            raw.fmt = self.fmt as _;
+            raw.type_ = self.type_ as _;
+            raw.qnt_type = self.qnt_type as _;
+            raw.fl = self.fl;
+            raw.zp = self.zp;
+            raw.scale = self.scale;
+            raw.w_stride = self.w_stride;
+            raw.size_with_stride = self.size_with_stride;
+            raw.pass_through = self.pass_through as u8;
+            raw.h_stride = self.h_stride;
+
+            let name = self.name.as_bytes();
+            let name_len = name.len().min(raw.name.len().saturating_sub(1));
+            for (dst, src) in raw.name.iter_mut().zip(&name[..name_len]) {
+                *dst = *src as c_char;
+            }
+            Ok(raw)
         }
     }
 
@@ -471,14 +511,92 @@ pub mod prelude {
     #[derive(Debug)]
     pub struct Rknn {
         context: rknn_sys::rknn_context,
+        io_mems: BoundIoMems,
     }
+
+    /// Tensor memory bound with [`Rknn::set_io_mem`], owned by the `Rknn` it is bound to.
+    #[derive(Debug, Default)]
+    struct BoundIoMems(Vec<RknnTensorMemory<'static>>);
+
+    // SAFETY: the buffers are released only in `Rknn::drop`, and are reached only through
+    // `Rknn::io_mem`, which needs `&mut Rknn`. Moving or sharing an `Rknn` between threads
+    // therefore never lets two threads touch a buffer at once, or one thread touch it during
+    // `run`.
+    unsafe impl Send for BoundIoMems {}
+    unsafe impl Sync for BoundIoMems {}
 
     impl Drop for Rknn {
         fn drop(&mut self) {
+            // Bound memory goes before the context it was created from.
+            self.io_mems.0.clear();
             if self.context != 0 {
                 unsafe { rknn_sys::rknn_destroy(self.context) };
             }
         }
+    }
+
+    /// Handle to tensor memory bound with [`Rknn::set_io_mem`] or [`Rknn::set_io_mem2`].
+    ///
+    /// Pass it to [`Rknn::io_mem`] to read or write the buffer.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct RknnIoMemId(usize);
+
+    /// Access to tensor memory bound to a model input or output.
+    ///
+    /// Returned by [`Rknn::io_mem`]. It borrows the [`Rknn`] mutably, so [`Rknn::run`] cannot
+    /// be called, and the buffer cannot be freed, while it is alive. Read access
+    /// (`size`, `fd`, `as_bytes`, `as_slice`, `sync`) comes from [`RknnTensorMemory`]
+    /// through `Deref`.
+    #[derive(Debug)]
+    pub struct RknnIoMem<'a> {
+        mem: &'a mut RknnTensorMemory<'static>,
+    }
+
+    impl std::ops::Deref for RknnIoMem<'_> {
+        type Target = RknnTensorMemory<'static>;
+
+        fn deref(&self) -> &Self::Target {
+            self.mem
+        }
+    }
+
+    impl RknnIoMem<'_> {
+        pub fn as_bytes_mut(&mut self) -> Result<&mut [u8], Error> {
+            self.mem.as_bytes_mut()
+        }
+
+        pub fn as_mut_slice<T: Pod>(&mut self) -> Result<&mut [T], Error> {
+            self.mem.as_mut_slice()
+        }
+
+        pub fn write_slice<T: Pod>(&mut self, data: &[T]) -> Result<(), Error> {
+            self.mem.write_slice(data)
+        }
+    }
+
+    /// Bytes needed to hold a tensor described by `attr`, after any changes the caller made
+    /// to its `type_`.
+    fn io_mem_size(attr: &RknnTensorAttr) -> Result<u64, Error> {
+        let n = attr.n_elems as u64;
+        let by_type = match attr.type_ {
+            RknnTensorType::Int8 | RknnTensorType::Uint8 | RknnTensorType::Boolean => n,
+            RknnTensorType::Float16
+            | RknnTensorType::BFloat16
+            | RknnTensorType::Int16
+            | RknnTensorType::Uint16 => n * 2,
+            RknnTensorType::Float32 | RknnTensorType::Int32 | RknnTensorType::Uint32 => n * 4,
+            RknnTensorType::Int64 => n * 8,
+            RknnTensorType::Int4 => n.div_ceil(2),
+            RknnTensorType::TypeMax => {
+                return Err(Error(format!(
+                    "Unknown tensor type for {}; cannot size its memory.",
+                    attr.name
+                )))
+            }
+        };
+        Ok(by_type
+            .max(attr.size as u64)
+            .max(attr.size_with_stride as u64))
     }
     impl Rknn {
         /// Initialize an RKNN model.
@@ -492,7 +610,10 @@ pub mod prelude {
         /// If successful, returns an `Rknn` instance; otherwise, returns an `Error`.
         #[deprecated(since = "0.2.4", note = "use Rknn::new() instead")]
         pub fn rknn_init<P: AsRef<std::path::Path>>(model_path: P) -> Result<Self, Error> {
-            let mut ret = Rknn { context: 0 };
+            let mut ret = Rknn {
+                context: 0,
+                io_mems: BoundIoMems::default(),
+            };
             let path_str = model_path.as_ref().to_string_lossy();
             let path_cstr = CString::new(path_str.as_ref())
                 .map_err(|e| Error(format!("Invalid model path: {}", e)))?;
@@ -550,8 +671,8 @@ pub mod prelude {
                 buf: buf.as_ptr() as *mut c_void,
                 size: total_bytes,
                 pass_through: if pass_through { 1 } else { 0 },
-                type_: type_ as u32,
-                fmt: fmt as u32,
+                type_: type_ as _,
+                fmt: fmt as _,
             };
 
             let result = unsafe { rknn_sys::rknn_inputs_set(self.context, 1, &mut c_input) };
@@ -575,14 +696,16 @@ pub mod prelude {
         ) -> Result<(), Error> {
             let mut c_inputs: Vec<rknn_sys::rknn_input> = inputs
                 .iter()
-                .map(|(idx, data, pass_through, type_, fmt)| rknn_sys::rknn_input {
-                    index: *idx as u32,
-                    buf: data.as_ptr() as *mut c_void,
-                    size: data.len() as u32,
-                    pass_through: if *pass_through { 1 } else { 0 },
-                    type_: *type_ as u32,
-                    fmt: *fmt as u32,
-                })
+                .map(
+                    |(idx, data, pass_through, type_, fmt)| rknn_sys::rknn_input {
+                        index: *idx as u32,
+                        buf: data.as_ptr() as *mut c_void,
+                        size: data.len() as u32,
+                        pass_through: if *pass_through { 1 } else { 0 },
+                        type_: *type_ as _,
+                        fmt: *fmt as _,
+                    },
+                )
                 .collect();
             let result = unsafe {
                 rknn_sys::rknn_inputs_set(
@@ -766,6 +889,83 @@ pub mod prelude {
             })
         }
 
+        /// Allocate tensor memory and bind it to a model input or output for zero-copy
+        /// inference (needed on RV1103/RV1106, which have no `rknn_inputs_set` /
+        /// `rknn_outputs_get` path).
+        ///
+        /// `attr` comes from [`Rknn::input_attrs`], [`Rknn::output_attrs`] or
+        /// [`Rknn::model_info`]; change its `type_` or `fmt` first if the model expects that.
+        /// The buffer is sized from `attr` (including `size_with_stride`) and allocated with
+        /// `rknn_create_mem`.
+        ///
+        /// The memory is owned by this `Rknn` and released only when it is dropped, so the
+        /// runtime can never be left pointing at a freed buffer. Binding the same tensor again
+        /// keeps the earlier buffer alive until then. Use the returned id with
+        /// [`Rknn::io_mem`] to write inputs before [`Rknn::run`] and read outputs after it,
+        /// without [`Rknn::outputs_get`].
+        pub fn set_io_mem(&mut self, attr: &RknnTensorAttr) -> Result<RknnIoMemId, Error> {
+            let mut raw_attr = attr.to_raw()?;
+            let size = u32::try_from(io_mem_size(attr)?).map_err(|_| {
+                Error(format!(
+                    "Tensor {} is too large for rknn_create_mem.",
+                    attr.name
+                ))
+            })?;
+            let raw = unsafe { rknn_sys::rknn_create_mem(self.context, size) };
+            if raw.is_null() {
+                return Err(Error("rknn_create_mem failed.".to_string()));
+            }
+            self.bind_io_mem(raw, &mut raw_attr)
+        }
+
+        /// Same as [`Rknn::set_io_mem`], but allocates with `rknn_create_mem2` and the given
+        /// `alloc_flags` (for example cacheable memory, which then needs
+        /// [`RknnTensorMemory::sync`]).
+        pub fn set_io_mem2(
+            &mut self,
+            attr: &RknnTensorAttr,
+            alloc_flags: u64,
+        ) -> Result<RknnIoMemId, Error> {
+            let mut raw_attr = attr.to_raw()?;
+            let size = io_mem_size(attr)?;
+            let raw = unsafe { rknn_sys::rknn_create_mem2(self.context, size, alloc_flags) };
+            if raw.is_null() {
+                return Err(Error("rknn_create_mem2 failed.".to_string()));
+            }
+            self.bind_io_mem(raw, &mut raw_attr)
+        }
+
+        fn bind_io_mem(
+            &mut self,
+            raw: *mut rknn_sys::rknn_tensor_mem,
+            raw_attr: &mut rknn_sys::_rknn_tensor_attr,
+        ) -> Result<RknnIoMemId, Error> {
+            // Owns `raw` from here on, so it is released on every path below.
+            let memory = RknnTensorMemory {
+                context: self.context,
+                raw,
+                _owner: PhantomData,
+            };
+            let result = unsafe { rknn_sys::rknn_set_io_mem(self.context, memory.raw, raw_attr) };
+            if result != 0 {
+                return rkerr!("rknn_set_io_mem failed.", result);
+            }
+            self.io_mems.0.push(memory);
+            Ok(RknnIoMemId(self.io_mems.0.len() - 1))
+        }
+
+        /// Read or write memory bound with [`Rknn::set_io_mem`].
+        ///
+        /// The returned [`RknnIoMem`] borrows `self` mutably, so drop it before calling
+        /// [`Rknn::run`].
+        pub fn io_mem(&mut self, id: RknnIoMemId) -> Result<RknnIoMem<'_>, Error> {
+            self.io_mems
+                .0
+                .get_mut(id.0)
+                .map(|mem| RknnIoMem { mem })
+                .ok_or_else(|| Error(format!("No bound tensor memory with id {}.", id.0)))
+        }
+
         /// Retrieve input/output information of the model.
         ///
         /// This method queries the model's input and output tensor attributes and prints them.
@@ -843,11 +1043,7 @@ pub mod prelude {
             if desired.buf.is_null() {
                 // Release all before returning error
                 unsafe {
-                    rknn_sys::rknn_outputs_release(
-                        self.context,
-                        n_total,
-                        all_raws.as_mut_ptr(),
-                    );
+                    rknn_sys::rknn_outputs_release(self.context, n_total, all_raws.as_mut_ptr());
                 }
                 return Err(Error(format!(
                     "rknn_outputs_get returned null buffer for output index {}",
@@ -856,8 +1052,7 @@ pub mod prelude {
             }
             let element_size = mem::size_of::<T>();
             let num_elements = desired.size as usize / element_size;
-            let t_slice =
-                unsafe { slice::from_raw_parts(desired.buf as *const T, num_elements) };
+            let t_slice = unsafe { slice::from_raw_parts(desired.buf as *const T, num_elements) };
 
             Ok(RknnOutput {
                 context: self.context,

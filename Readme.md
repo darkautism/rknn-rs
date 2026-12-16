@@ -44,6 +44,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+## RV1103 zero-copy inference
+
+RV1103 uses bound tensor memory instead of `input_set` / `outputs_get`. Model loading,
+queries, `run`, and resource cleanup use the same `Rknn` API as on other chips.
+
+```rust
+use rknn_rs::prelude::*;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut rknn = Rknn::new("model.rknn")?;
+    let model_info = rknn.model_info()?;
+
+    // Change type_ / fmt on a cloned attr first if your model needs that.
+    let input = rknn.set_io_mem(&model_info.input_attrs[0])?;
+    let output = rknn.set_io_mem(&model_info.output_attrs[0])?;
+
+    {
+        let mut input_mem = rknn.io_mem(input)?;
+        // Input bytes laid out as the input attr describes (fmt, type_). If
+        // size_with_stride != size, each row must be padded to w_stride.
+        let flattened_input: Vec<u8> = vec![0; input_mem.size()? as usize];
+        input_mem.write_slice(&flattened_input)?;
+    }
+
+    rknn.run()?;
+
+    // Native output data; interpret it using the output attr's type_ and quantization.
+    let output_mem = rknn.io_mem(output)?;
+    let _output: &[u8] = output_mem.as_bytes()?;
+    // No rknn_outputs_get / outputs_get call is needed.
+    Ok(())
+}
+```
+
+For models with multiple tensors, call `set_io_mem` once per input and output with its
+`RknnTensorAttr`. The `Rknn` owns every bound buffer and releases it with `rknn_destroy_mem`
+when it is dropped, so the runtime never sees freed memory. `io_mem` borrows the `Rknn`
+mutably, which is why the input view above is dropped before `run`.
+
 ## LICENSE
 
 MIT
